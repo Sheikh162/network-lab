@@ -7,4 +7,6 @@ export type Node = {
   baseImage: string; 
   guacamoleConnectionId: string | null;
   guacamoleUrl: string | null;
+  protocol: "vnc" | "telnet";
+  pcNumber?: number | null; 
 };

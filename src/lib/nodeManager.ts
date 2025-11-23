@@ -41,7 +41,21 @@ export async function createNode(baseImage: string): Promise<Node> {
     const nodes = await readNodes();
     const newNodeId = randomUUID();
     const overlayPath = path.join(OVERLAYS_DIR, `${newNodeId}.qcow2`);
-    const BASE_IMAGE_PATH = path.resolve(`./base_images/${baseImage}`); 
+    const BASE_IMAGE_PATH = path.resolve(`./base_images/${baseImage}`);
+
+    let pcNumber: number | null = null;
+
+    if (!baseImage.toLowerCase().includes("ios")) {
+      // it's a PC
+      const existingPCs = nodes.filter(n => n.protocol === "vnc");
+      pcNumber = existingPCs.length + 1;  // first PC → 1, second → 2
+    }
+
+
+    const protocol = baseImage.toLowerCase().includes("router")
+      ? "telnet"
+      : "vnc";
+
 
     if (!fsSync.existsSync(BASE_IMAGE_PATH)) {
       throw new Error(`Base image not found: ${BASE_IMAGE_PATH}`);
@@ -56,9 +70,11 @@ export async function createNode(baseImage: string): Promise<Node> {
       pid: null,
       vncPort: null,
       overlayPath,
-      baseImage:BASE_IMAGE_PATH,
+      baseImage: BASE_IMAGE_PATH,
       guacamoleConnectionId: null,
       guacamoleUrl: null,
+      protocol,
+      pcNumber
     };
 
     nodes.push(newNode);
@@ -79,12 +95,63 @@ export async function startNode(id: string): Promise<Node> {
     let vncPort = 5901;
     while (usedPorts.includes(vncPort)) { vncPort++; }
 
-    const qemuProcess = spawn('qemu-system-x86_64', [
+    let qemuArgs: string[] = [];
+
+    if (node.protocol === "telnet") {
+      qemuArgs = [
         '-drive', `file=${node.overlayPath},if=virtio`,
-        '-vnc', `0.0.0.0:${vncPort - 5900}`,
-        '-m', '512M'
-      ], { detached: true, stdio: 'ignore' }
-    );
+        '-nographic',
+
+        '-serial', `telnet:0.0.0.0:${vncPort},server,nowait`,
+
+        '-m', '2G',
+
+        '-netdev', 'socket,id=net0,mcast=230.0.0.1:1234',
+        '-device', `e1000,netdev=net0,mac=DE:AD:BE:EF:${node.id.slice(0, 2)}:01`,
+
+        '-netdev', 'socket,id=net1,mcast=230.0.0.2:1234',
+        '-device', `e1000,netdev=net1,mac=DE:AD:BE:EF:${node.id.slice(0, 2)}:02`,
+      ];
+    } else if (node.protocol === "vnc") {
+
+      if (node.pcNumber === 1) {
+        qemuArgs = [
+          '-drive', `file=${node.overlayPath},if=virtio`,
+          '-vnc', `0.0.0.0:${vncPort - 5900}`,
+          '-m', '512M',
+
+          '-netdev', 'socket,id=net0,mcast=230.0.0.1:1234',
+          '-device', `e1000,netdev=net0,mac=DE:AD:BE:EF:${node.id.slice(0, 2)}:AA`,
+        ];
+      }
+
+      else if (node.pcNumber === 2) {
+        qemuArgs = [
+          '-drive', `file=${node.overlayPath},if=virtio`,
+          '-vnc', `0.0.0.0:${vncPort - 5900}`,
+          '-m', '512M',
+
+          '-netdev', 'socket,id=net0,mcast=230.0.0.2:1234',
+          '-device', `e1000,netdev=net0,mac=DE:AD:BE:EF:${node.id.slice(0, 2)}:BB`,
+        ];
+      }
+
+      else {
+        qemuArgs = [
+          '-drive', `file=${node.overlayPath},if=virtio`,
+          '-vnc', `0.0.0.0:${vncPort - 5900}`,
+          '-m', '512M',
+
+          '-netdev', 'socket,id=net0,mcast=230.0.0.1:1234',
+          '-device', `e1000,netdev=net0,mac=DE:AD:BE:EF:${node.id.slice(0, 2)}:CC`,
+        ];
+      }
+    }
+
+
+
+    const qemuProcess = spawn('qemu-system-x86_64', qemuArgs, { detached: true, stdio: 'ignore' });
+
     qemuProcess.unref();
 
     node.pid = qemuProcess.pid!;
@@ -94,12 +161,12 @@ export async function startNode(id: string): Promise<Node> {
     if (node.guacamoleConnectionId) {
     } else {
       try {
-        const connId = await createGuacamoleConnection(node.id, vncPort, 'host.docker.internal');
+        const connId = await createGuacamoleConnection(node.id, vncPort, 'host.docker.internal', node.protocol);
         node.guacamoleConnectionId = connId;
         node.guacamoleUrl = `http://localhost:8080/guacamole/#/client/${encodeURIComponent(connId)}`;
       } catch (err) {
         console.error('Failed to auto-register with Guacamole:', err);
-        try { process.kill(node.pid); } catch {}
+        try { process.kill(node.pid); } catch { }
         throw new Error('Failed to register node with Guacamole.');
       }
     }
@@ -110,30 +177,30 @@ export async function startNode(id: string): Promise<Node> {
 }
 
 export async function stopNode(id: string): Promise<Node> {
-    return fileMutex.runExclusive(async () => {
-        const nodes = await readNodes();
-        const node = nodes.find((n) => n.id === id);
-      
-        if (!node) throw new Error('Node not found.');
-        if (node.status === 'stopped' || !node.pid) return node;
-      
-        try {
-          process.kill(node.pid);
-        } catch (error) { }
+  return fileMutex.runExclusive(async () => {
+    const nodes = await readNodes();
+    const node = nodes.find((n) => n.id === id);
 
-        if (node.guacamoleConnectionId) {
-          await deleteGuacamoleConnection(node.guacamoleConnectionId);
-        }
-      
-        node.pid = null;
-        node.status = 'stopped';
-        node.vncPort = null;
-        node.guacamoleConnectionId = null;
-        node.guacamoleUrl = null;
-      
-        await writeNodes(nodes);
-        return node;
-    });
+    if (!node) throw new Error('Node not found.');
+    if (node.status === 'stopped' || !node.pid) return node;
+
+    try {
+      process.kill(node.pid);
+    } catch (error) { }
+
+    if (node.guacamoleConnectionId) {
+      await deleteGuacamoleConnection(node.guacamoleConnectionId);
+    }
+
+    node.pid = null;
+    node.status = 'stopped';
+    node.vncPort = null;
+    node.guacamoleConnectionId = null;
+    node.guacamoleUrl = null;
+
+    await writeNodes(nodes);
+    return node;
+  });
 }
 
 export async function wipeNode(id: string): Promise<Node> {
@@ -199,7 +266,7 @@ export async function deleteNode(id: string): Promise<void> {
     if (nodeIndex === -1) {
       throw new Error('Node not found.');
     }
-    
+
     const node = nodes[nodeIndex];
 
     if (node.status === 'running' && node.pid) {

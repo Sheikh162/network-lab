@@ -64,7 +64,7 @@ export async function findExistingConnection(nodeId: string, vncPort: number, ho
   return null;
 }
 
-export async function createGuacamoleConnection(nodeId: string, vncPort: number, hostname = 'host.docker.internal'): Promise<string> {
+export async function createGuacamoleConnection(nodeId: string, vncPort: number, hostname = 'host.docker.internal', nodeProtocol: "vnc" | "telnet"): Promise<string> {
   try {
     const existing = await findExistingConnection(nodeId, vncPort, hostname);
     if (existing) {
@@ -74,44 +74,58 @@ export async function createGuacamoleConnection(nodeId: string, vncPort: number,
     const { authToken } = await getGuacAuthToken();
     if (!authToken) throw new Error('No Guacamole auth token available');
 
+    const isRouter = nodeId.toLowerCase().includes("router");
+    const protocol = nodeProtocol || "vnc";
+
+    const params: any = {
+      port: String(vncPort),
+      'read-only': '',
+      'disable-server-input': '',
+      'disable-display-resize': '',
+      'swap-red-blue': '',
+      cursor: '',
+      'color-depth': '',
+      'force-lossless': '',
+      'compress-level': '',
+      'quality-level': '',
+      'clipboard-encoding': '',
+      'disable-copy': '',
+      'disable-paste': '',
+      'dest-port': '',
+      'recording-exclude-output': '',
+      'recording-exclude-mouse': '',
+      'recording-include-keys': '',
+      'create-recording-path': '',
+      'recording-write-existing': '',
+      'enable-sftp': '',
+      'sftp-port': '',
+      'sftp-timeout': '',
+      'sftp-server-alive-interval': '',
+      'sftp-disable-download': '',
+      'sftp-disable-upload': '',
+      'enable-audio': '',
+      'wol-send-packet': '',
+      'wol-udp-port': '',
+      'wol-wait-time': '',
+      hostname: 'host.docker.internal',
+      password: ''
+    };
+
+    if (protocol === "telnet") {
+      params.username = "";
+      params.password = "";
+      params.encoding = "utf-8";
+      params.terminal_type = "xterm";
+      params.backspace = "auto";
+      params.font_size = "12";
+    }
+
     const body = {
       parentIdentifier: 'ROOT',
       name: `Node ${nodeId.substring(0, 8)}`,
-      identifier: nodeId, 
-      protocol: 'vnc',
-      parameters: {
-        port: String(vncPort),
-        'read-only': '',
-        'disable-server-input': '',
-        'disable-display-resize': '',
-        'swap-red-blue': '',
-        cursor: '',
-        'color-depth': '',
-        'force-lossless': '',
-        'compress-level': '',
-        'quality-level': '',
-        'clipboard-encoding': '',
-        'disable-copy': '',
-        'disable-paste': '',
-        'dest-port': '',
-        'recording-exclude-output': '',
-        'recording-exclude-mouse': '',
-        'recording-include-keys': '',
-        'create-recording-path': '',
-        'recording-write-existing': '',
-        'enable-sftp': '',
-        'sftp-port': '',
-        'sftp-timeout': '',
-        'sftp-server-alive-interval': '',
-        'sftp-disable-download': '',
-        'sftp-disable-upload': '',
-        'enable-audio': '',
-        'wol-send-packet': '',
-        'wol-udp-port': '',
-        'wol-wait-time': '',
-        hostname: 'host.docker.internal',
-        password: '' 
-      },
+      identifier: nodeId,
+      protocol,            
+      parameters: params,  
       attributes: {
         'failover-only': '',
         'guacd-encryption': '',
@@ -137,21 +151,21 @@ export async function createGuacamoleConnection(nodeId: string, vncPort: number,
     const text = await createRes.text();
     if (!createRes.ok) {
       console.error('Guacamole create response:', createRes.status, text);
-      if (createRes.status === 409 || createRes.status === 400 || createRes.status === 500) {
+      if ([400, 409, 500].includes(createRes.status)) {
         const existing2 = await findExistingConnection(nodeId, vncPort, hostname);
         if (existing2) return existing2;
       }
       throw new Error(`Failed to create Guacamole connection: ${createRes.status} ${text}`);
     }
 
-    let data;
-    try {
-      data = JSON.parse(text);
-    } catch (err) {
-      throw new Error('Failed to parse Guacamole create response: ' + text);
-    }
+    const data = JSON.parse(text);
+    const id =
+      data.identifier ??
+      data.connection_id ??
+      data.connectionId ??
+      data.id ??
+      data.identifier?.toString?.();
 
-    const id = data.identifier ?? data.identifier?.toString?.() ?? data.connection_id ?? data.connectionId ?? data.id;
     if (!id) {
       const found = await findExistingConnection(nodeId, vncPort, hostname);
       if (found) return found;
@@ -163,6 +177,7 @@ export async function createGuacamoleConnection(nodeId: string, vncPort: number,
     throw err;
   }
 }
+
 
 export async function deleteGuacamoleConnection(identifier: string): Promise<void> {
   try {
